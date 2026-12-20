@@ -1,6 +1,6 @@
-import { listar, criar } from '../api.js?v=20261121g';
-import { sb } from '../api.js?v=20261121g';
-import * as ui from '../ui.js?v=20261121g';
+import { listar, criar } from '../api.js?v=20261220b';
+import { sb } from '../api.js?v=20261220b';
+import * as ui from '../ui.js?v=20261220b';
 
 // Prazo da manifestação do destinatário: 15 dias a partir da emissão
 const DIAS_PRAZO = 15;
@@ -40,8 +40,11 @@ export async function render(raiz, ctx) {
   const lojas = await listar('arm_lojas', { ordem: 'nome' });
   const comCertificado = lojas.filter((l) => l.certificado_caminho);
 
+  // Sem a coluna xml na lista: são 200 documentos e o XML inteiro de cada
+  // um pesava a abertura; o conteúdo é buscado só ao clicar em Ver XML.
   const baixados = await listar('xml_baixados', {
-    select: '*, arm_lojas(nome)',
+    select: 'id, loja_id, cnpj, emitente_cnpj, emitente_nome, chave, tipo, '
+      + 'schema, emitida_em, manifestacao, nsu, baixado_em, arm_lojas(nome)',
     ordem: 'baixado_em',
     asc: false,
     limite: 200,
@@ -349,9 +352,20 @@ export async function render(raiz, ctx) {
 
   // ------------------------------------------------------- visualizar
   for (const b of raiz.querySelectorAll('[data-ver]')) {
-    b.addEventListener('click', () => {
+    b.addEventListener('click', async () => {
       const doc = baixados.find((d) => d.id === b.dataset.ver);
       if (!doc) return;
+      if (doc.xml == null) {
+        b.disabled = true;
+        const { data, error } = await sb.from('xml_baixados')
+          .select('xml').eq('id', doc.id).maybeSingle();
+        b.disabled = false;
+        if (error || !data) {
+          ui.toast('Não foi possível carregar o XML deste documento.', 'erro');
+          return;
+        }
+        doc.xml = data.xml || '';
+      }
       const { corpo } = ui.modal({
         titulo: `XML — ${doc.chave || doc.nsu || ''}`,
         largura: '900px',
