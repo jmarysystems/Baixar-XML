@@ -32,7 +32,7 @@ function prazoManifestacao(d) {
 }
 
 export async function render(raiz, ctx) {
-  ctx.setTitulo('Baixar XML');
+  ctx.setTitulo('Radar XML');
 
   const podeBaixar = ctx.pode('xml', 'cadastrar');
   const podeExcluir = ctx.pode('xml', 'excluir');
@@ -62,7 +62,7 @@ export async function render(raiz, ctx) {
 
   raiz.innerHTML = `
     <div class="cartao">
-      <div class="cartao-topo"><h2>Baixar XML da SEFAZ</h2></div>
+      <div class="cartao-topo"><h2>Radar XML da SEFAZ</h2></div>
       <p class="sub">Escolha o estabelecimento (com certificado digital) e como quer buscar:
         pela sequência de documentos (NSU) ou por uma nota específica (chave de acesso).</p>
 
