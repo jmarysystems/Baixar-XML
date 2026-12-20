@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>Radar XML</title>
-  <link rel="stylesheet" href="assets/styles.css">
+  <link rel="stylesheet" href="assets/styles.css?v=20261220b">
 </head>
 <body>
   <div id="app"><div class="carregando">Carregando…</div></div>
@@ -27,12 +27,12 @@
       });
       setTimeout(function () {
         var app = document.getElementById('app');
-        if (app && app.querySelector('.carregando')) {
+        if (app && app.querySelector(':scope > .carregando')) { // só o carregando inicial; o da tela fica dentro do layout
           mostrar('A aplicação não iniciou', 'Os módulos não carregaram. Recarregue com Ctrl+Shift+R.');
         }
-      }, 8000);
+      }, 60000);
     })();
   </script>
-  <script type="module" src="assets/app.js?v=20261219a"></script>
+  <script type="module" src="assets/app.js?v=20261220b"></script>
 </body>
 </html>
