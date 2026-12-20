@@ -118,20 +118,32 @@ def contexto_tls(pfx, senha):
 def main():
     if not re.fullmatch(r"\d{14}", GTIN): raise RuntimeError("GTIN inválido")
     pfx, senha = baixar_certificado(LOJA_ID)
+    # Leiaute consGTIN_v1.00 (NT 2022.001): raiz versao="1.00" e SOMENTE
+    # <GTIN> — tpAmb/verAplic/CNPJ não existem neste serviço (o CNPJ vai
+    # no certificado). Envelope: Body > ccgConsGTIN (namespace
+    # .../wsdl/ccgConsGtin) > nfeDadosMsg > consGTIN, com SOAPAction.
     cons = ('<consGTIN xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">'
-            f"<tpAmb>1</tpAmb><verAplic>JMarySystems</verAplic>"
-            + (f"<CNPJ>{CNPJ}</CNPJ>" if CNPJ else "")
-            + f"<GTIN>{GTIN}</GTIN></consGTIN>")
+            f"<GTIN>{GTIN}</GTIN></consGTIN>")
     envelope = ('<?xml version="1.0" encoding="utf-8"?>'
         '<soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
         'xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
         'xmlns:soap12="http://www.w3.org/2003/05/soap-envelope"><soap12:Body>'
-        '<nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/CCGConsGTIN">'
-        f"{cons}</nfeDadosMsg></soap12:Body></soap12:Envelope>").encode()
+        '<ccgConsGTIN xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/ccgConsGtin">'
+        f"<nfeDadosMsg>{cons}</nfeDadosMsg></ccgConsGTIN>"
+        "</soap12:Body></soap12:Envelope>").encode()
     req = urllib.request.Request(ENDPOINT, data=envelope, method="POST",
-        headers={"Content-Type": "application/soap+xml; charset=utf-8"})
-    with urllib.request.urlopen(req, timeout=120, context=contexto_tls(pfx, senha)) as resp:
-        xml = resp.read().decode("utf-8", "replace")
+        headers={"Content-Type": 'application/soap+xml; charset=utf-8; '
+                 'action="http://www.portalfiscal.inf.br/nfe/wsdl/ccgConsGtin/ccgConsGTIN"'})
+    http_status, xml = 200, ""
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=contexto_tls(pfx, senha)) as resp:
+            http_status = resp.status
+            xml = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        # SOAP Fault vem com HTTP 500: capturar o corpo (não perder o erro).
+        http_status = exc.code
+        xml = exc.read().decode("utf-8", "replace")
+        print(f"::error::SVRS HTTP {http_status}: {xml[:2000]}")
     def tag(n):
         m = re.search(rf"<(?:\w+:)?{n}>([\s\S]*?)</(?:\w+:)?{n}>", xml)
         return (m.group(1).replace("&lt;", "<").replace("&gt;", ">")
@@ -139,6 +151,9 @@ def main():
     def tags(n):
         return [m.strip() for m in re.findall(rf"<(?:\w+:)?{n}>([\s\S]*?)</(?:\w+:)?{n}>", xml)]
     retorno = {"request_id": REQUEST_ID, "gtin": GTIN, "cnpj": CNPJ,
+        "http_status": http_status,
+        "erro": (None if http_status == 200 else
+                 tag("Text") or tag("faultstring") or xml[:2000]),
         "consultado_em": datetime.now(timezone.utc).isoformat(),
         "cStat": tag("cStat"), "xMotivo": tag("xMotivo"), "GTIN": tag("GTIN"),
         "tpGTIN": tag("tpGTIN"), "marca": tag("marca"), "xProd": tag("xProd"),
