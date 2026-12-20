@@ -1,0 +1,41 @@
+name: Consulta CCG (GTIN)
+on:
+  workflow_dispatch:
+    inputs:
+      gtin: { description: 'GTIN/EAN', required: true }
+      cnpj: { description: 'CNPJ da loja (certificado)', required: false, default: '' }
+      loja_id: { description: 'UUID da loja em arm_lojas', required: false, default: '' }
+      request_id: { description: 'ID da solicitação (aba CCG)', required: false, default: '' }
+permissions:
+  contents: write
+concurrency:
+  group: ccg-consulta
+  cancel-in-progress: false
+jobs:
+  consultar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Instalar dependência
+        run: pip install --quiet cryptography
+      # Reutiliza a comunicação do Baixar XML: mesmo secret já cadastrado
+      # neste repo; .pfx no bucket privado e senha no Vault (RPC).
+      - name: Consultar CCG com certificado da loja
+        env:
+          GTIN: ${{ inputs.gtin }}
+          CNPJ: ${{ inputs.cnpj }}
+          LOJA_ID: ${{ inputs.loja_id }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          SUPABASE_URL: https://cowbpaaaguylhlvnlaac.supabase.co
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python tools/ccg_consultar.py
+      - name: Gravar resultado no repositório
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ccg-resultados/
+          git diff --cached --quiet || git commit -m "CCG: resultado GTIN ${{ inputs.gtin }}"
+          git push
