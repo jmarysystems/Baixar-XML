@@ -1,8 +1,8 @@
 // Shell: login, layout e rota única.
-import { sb, sair, sessao, meuPerfil, entrar, minhasPermissoes } from './api.js?v=20261220b';
-import { SISTEMA } from './config.js?v=20261220b';
-import * as ui from './ui.js?v=20261220b';
-import * as tela from './views/tela.js?v=20261220b';
+import { sb, sair, sessao, meuPerfil, entrar, minhasPermissoes } from './api.js?v=20261221a';
+import { SISTEMA } from './config.js?v=20261221a';
+import * as ui from './ui.js?v=20261221a';
+import * as tela from './views/tela.js?v=20261221a';
 
 const app = document.getElementById('app');
 let perfil = null;
@@ -117,16 +117,28 @@ sb.auth.onAuthStateChange((evento) => {
   }
 });
 
+// Sem timeout, uma sessão/conexão travada deixava a tela no "Carregando…"
+// até o watchdog de 60s acusar que os módulos não carregaram.
+function comTimeout(promessa, ms = 15000) {
+  return Promise.race([
+    promessa,
+    new Promise((_, rejeitar) => setTimeout(
+      () => rejeitar(new Error('A conexão demorou para responder. Confira a internet e tente entrar novamente.')),
+      ms,
+    )),
+  ]);
+}
+
 (async function iniciar() {
   try {
-    const s = await sessao();
+    const s = await comTimeout(sessao());
     if (!s) return telaLogin();
-    perfil = await meuPerfil();
+    perfil = await comTimeout(meuPerfil());
     if (!perfil) {
       await sair();
       return telaLogin('Sua conta não tem perfil de usuário.');
     }
-    perfil.permissoes = await minhasPermissoes();
+    perfil.permissoes = await comTimeout(minhasPermissoes()).catch(() => ({}));
     iniciarApp();
   } catch (erro) {
     telaLogin(erro.message);
