@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>Radar XML</title>
-  <link rel="stylesheet" href="assets/styles.css?v=20261220b">
+  <link rel="stylesheet" href="assets/styles.css?v=20261221a">
 </head>
 <body>
   <div id="app"><div class="carregando">Carregando…</div></div>
@@ -13,7 +13,9 @@
     (function () {
       function mostrar(titulo, detalhe) {
         var app = document.getElementById('app');
-        if (!app) return;
+        // Só substitui a tela se ainda estiver no carregamento inicial;
+        // erro depois do app iniciado não derruba a tela em uso.
+        if (!app || !app.querySelector(':scope > .carregando')) return;
         app.innerHTML = '<div style="max-width:820px;margin:40px auto;padding:20px;font-family:system-ui">' +
           '<h2 style="color:#8c1d18">' + titulo + '</h2>' +
           '<pre style="white-space:pre-wrap;background:#fbe3e1;padding:14px;border-radius:8px">' +
@@ -33,6 +35,6 @@
       }, 60000);
     })();
   </script>
-  <script type="module" src="assets/app.js?v=20261220b"></script>
+  <script type="module" src="assets/app.js?v=20261221a"></script>
 </body>
 </html>
