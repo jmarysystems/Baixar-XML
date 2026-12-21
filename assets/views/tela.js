@@ -1,6 +1,6 @@
-import { listar, criar } from '../api.js?v=20261220b';
-import { sb } from '../api.js?v=20261220b';
-import * as ui from '../ui.js?v=20261220b';
+import { listar, criar } from '../api.js?v=20261221a';
+import { sb } from '../api.js?v=20261221a';
+import * as ui from '../ui.js?v=20261221a';
 
 // Prazo da manifestação do destinatário: 15 dias a partir da emissão
 const DIAS_PRAZO = 15;
