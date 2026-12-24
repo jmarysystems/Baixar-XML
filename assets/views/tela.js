@@ -2,35 +2,6 @@ import { listar, criar } from '../api.js?v=20261221a';
 import { sb } from '../api.js?v=20261221a';
 import * as ui from '../ui.js?v=20261221a';
 
-// Prazo da manifestação do destinatário: 15 dias a partir da emissão
-const DIAS_PRAZO = 15;
-
-function prazoManifestacao(d) {
-  if (!(d.tipo || '').startsWith('resNFe') || !d.emitida_em) return null;
-
-  const emissao = new Date(d.emitida_em);
-  if (Number.isNaN(emissao.getTime())) return null;
-
-  const prazo = new Date(emissao.getTime() + DIAS_PRAZO * 24 * 60 * 60 * 1000);
-  const hoje = new Date();
-  const dias = Math.floor((prazo - hoje) / (24 * 60 * 60 * 1000));
-
-  if (dias < 0) {
-    return {
-      classe: 'badge-vermelho',
-      texto: `não manifestada · vencido há ${Math.abs(dias)}d`,
-      vencida: true,
-    };
-  }
-  if (dias === 0) {
-    return { classe: 'badge-laranja', texto: 'vence hoje', vencida: false };
-  }
-  if (dias <= 5) {
-    return { classe: 'badge-amarelo', texto: `faltam ${dias} dia(s)`, vencida: false };
-  }
-  return { classe: 'badge-verde', texto: `faltam ${dias} dias`, vencida: false };
-}
-
 export async function render(raiz, ctx) {
   ctx.setTitulo('Radar XML');
 
@@ -38,7 +9,12 @@ export async function render(raiz, ctx) {
   const podeExcluir = ctx.pode('xml', 'excluir');
 
   const lojas = await listar('arm_lojas', { ordem: 'nome' });
+  const lojasClaeck = lojas.filter((l) =>
+    (l.cnpj_cpf || '').replace(/\D/g, '').startsWith('08207869'));
   const comCertificado = lojas.filter((l) => l.certificado_caminho);
+  const certNome = comCertificado[0]?.certificado_nome || '';
+  const certCnpj = (certNome.match(/\d{14}/g) || []).pop() || '';
+  const certRaizOk = certCnpj.startsWith('08207869');
 
   // Sem a coluna xml na lista: são 200 documentos e o XML inteiro de cada
   // um pesava a abertura; o conteúdo é buscado só ao clicar em Ver XML.
@@ -52,13 +28,20 @@ export async function render(raiz, ctx) {
 
   const pedidos = await listar('xml_pedidos', { ordem: 'criado_em', asc: false, limite: 10 });
 
-  let config = { automatico: false, loja_id: null, cnpj: null, ult_nsu: '0' };
+  let configs = [];
+  let configErro = '';
   try {
-    const { data } = await sb.from('xml_config').select('*').eq('id', true).maybeSingle();
-    if (data) config = data;
-  } catch (_) { /* mantém o padrão desligado */ }
+    const { data, error } = await sb.from('xml_config_lojas')
+      .select('*').order('cnpj');
+    if (error) throw error;
+    configs = data || [];
+  } catch (erro) {
+    configErro = 'Configuração por loja ainda não criada no banco '
+      + '(rode o SQL sefaz-xml-4-lojas-sem-manifestar.sql).';
+  }
+  const configDaLoja = (lojaId) => configs.find((c) => c.loja_id === lojaId) || {};
 
-  const opcoesLoja = comCertificado.map((l) => `<option value="${ui.esc(l.id)}"
+  const opcoesLoja = lojasClaeck.map((l) => `<option value="${ui.esc(l.id)}"
       data-cnpj="${ui.esc(l.cnpj_cpf || '')}"
       data-cuf="${ui.esc((l.codigo_ibge_estado || '').padStart(2, '0'))}">
       ${ui.esc(l.nome)}</option>`).join('');
@@ -66,8 +49,12 @@ export async function render(raiz, ctx) {
   raiz.innerHTML = `
     <div class="cartao">
       <div class="cartao-topo"><h2>Radar XML da SEFAZ</h2></div>
-      <p class="sub">Escolha o estabelecimento (com certificado digital) e como quer buscar:
-        pela sequência de documentos (NSU) ou por uma nota específica (chave de acesso).</p>
+      <p class="sub">Baixa resumos e XML completos já disponíveis na SEFAZ,
+        <strong>sem manifestar</strong> (sem ciência/confirmação).
+        O certificado da Loja 01 serve às 4 lojas da mesma raiz de CNPJ.</p>
+      ${certCnpj && !certRaizOk ? `<p class="sub" style="color:#8c1d18">
+        ⚠️ O certificado cadastrado é do CNPJ ${ui.esc(certCnpj)}, de outra raiz,
+        e não baixa as lojas 08207869. Cadastre o A1 da raiz 08207869 na Loja 01.</p>` : ''}
 
       <div class="abas" id="abas">
         <button type="button" class="aba ativa" data-aba="nsu">Por NSU</button>
@@ -116,29 +103,29 @@ export async function render(raiz, ctx) {
     </div>
 
     <div class="cartao">
-      <div class="cartao-topo"><h2>Download automático por NSU</h2></div>
-      <p class="sub">Ligado, o sistema busca os documentos novos sozinho, respeitando
-        o intervalo que a SEFAZ permite. Desligado por padrão.</p>
-
-      <label class="campo" style="flex-direction:row;align-items:center;gap:10px">
-        <input type="checkbox" id="auto" ${config.automatico ? 'checked' : ''}
-               style="width:18px;height:18px">
-        <span style="font-weight:600">Baixar automaticamente</span>
-      </label>
-
-      <div class="grade grade-2" style="margin-top:12px">
-        <label class="campo"><span>Estabelecimento</span>
-          <select id="auto-loja">
-            <option value="">—</option>
-            ${comCertificado.map((l) => `<option value="${ui.esc(l.id)}"
-               data-cnpj="${ui.esc(l.cnpj_cpf || '')}"
-               data-cuf="${ui.esc((l.codigo_ibge_estado || '').padStart(2, '0'))}"
-               ${config.loja_id === l.id ? 'selected' : ''}>${ui.esc(l.nome)}</option>`).join('')}
-          </select></label>
-        <label class="campo"><span>CNPJ</span>
-          <input id="auto-cnpj" value="${ui.esc(config.cnpj || '')}" placeholder="somente números"></label>
-      </div>
-
+      <div class="cartao-topo"><h2>Download automático por loja (sem manifestar)</h2></div>
+      <p class="sub">Cada loja tem seu NSU. Ao esgotar a fila (ou cStat 137/656),
+        a próxima consulta só acontece 1 hora depois, como a SEFAZ exige.</p>
+      ${configErro ? `<p class="sub" style="color:#8c1d18">⚠️ ${ui.esc(configErro)}</p>` : ''}
+      <div class="tabela-rolagem"><table>
+        <thead><tr><th>Loja</th><th>CNPJ</th><th>Automático</th><th>Último NSU</th>
+          <th>cStat</th><th>Próxima consulta</th></tr></thead>
+        <tbody>
+          ${lojasClaeck.map((l) => {
+            const c = configDaLoja(l.id);
+            return `<tr>
+              <td>${ui.esc(l.nome)}</td>
+              <td class="mono">${ui.esc((l.cnpj_cpf || '').replace(/\D/g, ''))}</td>
+              <td><input type="checkbox" class="auto-loja" data-loja="${ui.esc(l.id)}"
+                    data-cnpj="${ui.esc((l.cnpj_cpf || '').replace(/\D/g, ''))}"
+                    ${c.automatico ? 'checked' : ''} style="width:18px;height:18px"></td>
+              <td class="mono">${ui.esc(c.ult_nsu || '0')}</td>
+              <td>${ui.esc(c.ultimo_cstat || '—')}</td>
+              <td>${c.proxima_consulta_em ? ui.dataHoraBR(c.proxima_consulta_em) : '—'}</td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table></div>
       <div class="linha-acoes" style="margin-top:12px">
         <button type="button" class="botao-pequeno" id="salvar-auto">Salvar configuração</button>
         <span class="sub" id="auto-status"></span>
@@ -153,26 +140,11 @@ export async function render(raiz, ctx) {
         <label class="campo"><span>Pesquisar</span>
           <input type="search" id="busca-docs"
                  placeholder="NSU, chave, CNPJ do emitente ou destinatário, nome ou tipo"></label>
-        <label class="campo"><span>Filtrar</span>
-          <select id="filtro-prazo">
-            <option value="todos">Todos os documentos</option>
-            <option value="vencidas">Não manifestadas — prazo vencido</option>
-            <option value="no_prazo">Não manifestadas — dentro do prazo</option>
-          </select></label>
       </div>
 
-      <div class="linha-acoes" style="margin-top:12px;flex-wrap:wrap">
-        <button type="button" class="botao-pequeno" id="lote-manifestar">
-          Manifestar todas as vencidas (<span id="qtd-vencidas">0</span>)
-        </button>
-        <button type="button" class="botao-pequeno botao-perigo" id="lote-negar">
-          Negar todas as vencidas (<span id="qtd-vencidas-2">0</span>)
-        </button>
-        <span class="sub" id="lote-status"></span>
-      </div>
       ${baixados.length ? `<div class="tabela-rolagem"><table>
         <thead><tr><th>CNPJ</th><th>Emitente</th><th>Chave</th><th>Tipo</th><th>Emissão</th>
-          <th>Prazo de manifestação</th><th>Manifestação</th><th>Recebimento</th><th>NSU</th>
+          <th>Documento</th><th>NSU</th>
           <th>Estabelecimento</th><th>Baixado em</th><th></th></tr></thead>
         <tbody>
           ${baixados.map((d) => `<tr data-id="${ui.esc(d.id)}" data-busca="${ui.esc(
@@ -187,43 +159,9 @@ export async function render(raiz, ctx) {
             <td class="mono">${ui.esc(d.chave || '—')}</td>
             <td>${ui.esc(d.tipo || d.schema || '—')}</td>
             <td>${d.emitida_em ? ui.dataBR(d.emitida_em) : '—'}</td>
-            <td>${(() => {
-              const p = prazoManifestacao(d);
-              return p ? `<span class="badge ${p.classe}">${ui.esc(p.texto)}</span>` : '—';
-            })()}</td>
-            <td>${(() => {
-              const resumo = (d.tipo || '').startsWith('resNFe') && d.chave;
-              if (!resumo) {
-                return d.tipo === 'NF-e'
-                  ? '<span class="badge badge-ok">completa</span>' : '—';
-              }
-              if (d.manifestacao === 'ciencia') {
-                return '<span class="badge badge-verde">manifestada</span>';
-              }
-              if (d.manifestacao === 'nao_realizada') {
-                return '<span class="badge badge-vermelho">não recebida</span>';
-              }
-              return `<button type="button" class="botao-pequeno"
-                        data-manifestar="${ui.esc(d.chave)}"
-                        data-loja="${ui.esc(d.loja_id || '')}">Manifestar</button>`;
-            })()}</td>
-            <td>${(() => {
-              const resumo = (d.tipo || '').startsWith('resNFe') && d.chave;
-              if (!resumo) return '—';
-              if (d.manifestacao) {
-                return d.manifestacao === 'nao_realizada'
-                  ? '<span class="badge badge-vermelho">negado</span>'
-                  : '<span class="badge badge-verde">aceito</span>';
-              }
-              const prazo = prazoManifestacao(d);
-              if (!prazo || prazo.vencida) {
-                return '<span class="sub" title="fora do prazo para negar">—</span>';
-              }
-              return `<button type="button" class="botao-pequeno botao-perigo"
-                        data-negar="${ui.esc(d.chave)}"
-                        data-loja="${ui.esc(d.loja_id || '')}"
-                        data-emitente="${ui.esc(d.emitente_nome || '')}">Negar</button>`;
-            })()}</td>
+            <td>${(d.tipo || '').startsWith('resNFe')
+              ? '<span class="badge badge-amarelo">resumo</span>'
+              : '<span class="badge badge-ok">completa</span>'}</td>
             <td class="mono">${ui.esc(d.nsu || '—')}</td>
             <td>${ui.esc(d.arm_lojas?.nome || '—')}</td>
             <td>${ui.dataHoraBR(d.baixado_em)}</td>
@@ -332,11 +270,13 @@ export async function render(raiz, ctx) {
         ult_nsu: porChave ? '0' : (String(dados.get('ult_nsu') || '0').replace(/\D/g, '') || '0'),
         tp_amb: tpAmb,
         cuf,
+        origem: 'manual',
+        acao: 'baixar',
         criado_por: ctx.perfil?.id || null,
       });
 
       andamento.innerHTML = `<div class="cartao">
-        <strong>⏳ Processando…</strong> — buscando na SEFAZ. Pode levar alguns minutos.</div>`;
+        <strong>⏳ Processando…</strong> — buscando na SEFAZ sem manifestar. Pode levar alguns minutos.</div>`;
       statusLinha.textContent = porChave ? 'pedido pela chave enviado' : 'pedido por NSU enviado';
       botao.textContent = 'Aguarde…';
       acompanhar(pedido.id);
@@ -396,251 +336,52 @@ export async function render(raiz, ctx) {
     });
   }
 
-  // ------------------------------------------------------ ações em lote
-  function vencidasNaoManifestadas() {
-    return baixados.filter((d) => {
-      if (!(d.tipo || '').startsWith('resNFe') || !d.chave) return false;
-      if (d.manifestacao) return false;
-      const p = prazoManifestacao(d);
-      return !!p && p.vencida;
-    });
-  }
-
-  function atualizarContadores() {
-    const total = vencidasNaoManifestadas().length;
-    const a = raiz.querySelector('#qtd-vencidas');
-    const b = raiz.querySelector('#qtd-vencidas-2');
-    if (a) a.textContent = total;
-    if (b) b.textContent = total;
-    const botaoM = raiz.querySelector('#lote-manifestar');
-    const botaoN = raiz.querySelector('#lote-negar');
-    if (botaoM) botaoM.disabled = total === 0;
-    if (botaoN) botaoN.disabled = total === 0;
-  }
-  atualizarContadores();
-
-  async function enviarLote(acao, justificativa) {
-    const docs = vencidasNaoManifestadas();
-    if (!docs.length) { ui.toast('Nenhuma nota vencida pendente.', 'erro'); return; }
-
-    const rotulo = acao === 'negar' ? 'negar' : 'manifestar';
-    if (!window.confirm(
-      `Confirmar ${rotulo} ${docs.length} nota(s) com prazo vencido?\n\n` +
-      'Cada uma gera um evento na SEFAZ. As que forem recusadas ficam marcadas com o motivo.')) {
-      return;
-    }
-
-    const statusLote = raiz.querySelector('#lote-status');
-    const botoes = [raiz.querySelector('#lote-manifestar'), raiz.querySelector('#lote-negar')];
-    botoes.forEach((b) => { if (b) b.disabled = true; });
-
-    let enviados = 0;
-    for (const d of docs) {
-      try {
-        await criar('xml_pedidos', {
-          acao,
-          loja_id: d.loja_id,
-          cnpj: d.cnpj,
-          chave: d.chave,
-          justificativa,
-          ult_nsu: '0',
-          tp_amb: '1',
-          cuf: '23',
-          criado_por: ctx.perfil?.id || null,
-        });
-        enviados += 1;
-        if (statusLote) statusLote.textContent = `enfileirando ${enviados}/${docs.length}…`;
-      } catch (erro) {
-        ui.toast(erro.message, 'erro');
-        break;
-      }
-    }
-
-    if (statusLote) {
-      statusLote.textContent = `${enviados} nota(s) na fila — o sistema envia em lotes de 25 por rodada`;
-    }
-    ui.toast(`${enviados} nota(s) enviadas para a fila.`);
-    setTimeout(() => ctx.recarregar(), 4000);
-  }
-
-  raiz.querySelector('#lote-manifestar')?.addEventListener('click', () => enviarLote('manifestar', null));
-  raiz.querySelector('#lote-negar')?.addEventListener('click', () => {
-    const motivo = window.prompt(
-      'Motivo da negativa (mínimo 15 caracteres), aplicado a todas as notas vencidas:',
-      'Mercadoria nao recebida / operacao nao realizada');
-    if (motivo === null) return;
-    if (motivo.trim().length < 15) {
-      ui.toast('A justificativa precisa de pelo menos 15 caracteres.', 'erro');
-      return;
-    }
-    enviarLote('negar', motivo.trim());
-  });
-
-  // --------------------------------------------------- negar recebimento
-  for (const b of raiz.querySelectorAll('[data-negar]')) {
-    b.addEventListener('click', async () => {
-      const chave = b.dataset.negar;
-      const lojaId = b.dataset.loja;
-      const emitente = b.dataset.emitente || '';
-      if (!lojaId) { ui.toast('Documento sem estabelecimento vinculado.', 'erro'); return; }
-
-      const justificativa = window.prompt(
-        `Negar o recebimento da nota${emitente ? ` de ${emitente}` : ''}?\n\n` +
-        `Chave: ${chave}\n\n` +
-        'Descreva o motivo (mínimo 15 caracteres). Isso registra a "Operação não Realizada" na SEFAZ:',
-        'Mercadoria nao recebida / operacao nao realizada');
-      if (justificativa === null) return;
-      if (justificativa.trim().length < 15) {
-        ui.toast('A justificativa precisa de pelo menos 15 caracteres.', 'erro');
-        return;
-      }
-
-      b.disabled = true;
-      b.textContent = 'Enviando…';
-      try {
-        const pedido = await criar('xml_pedidos', {
-          acao: 'negar',
-          loja_id: lojaId,
-          cnpj: b.closest('tr').querySelector('td').textContent.trim(),
-          chave,
-          justificativa: justificativa.trim(),
-          ult_nsu: '0',
-          tp_amb: '1',
-          cuf: '23',
-          criado_por: ctx.perfil?.id || null,
-        });
-        andamento.innerHTML = `<div class="cartao">
-          <strong>⏳ Negativa enviada para a fila</strong> — a SEFAZ registra o evento
-          e a linha passa a mostrar "não recebida".</div>`;
-        acompanhar(pedido.id);
-      } catch (erro) {
-        ui.toast(erro.message, 'erro');
-        b.disabled = false;
-        b.textContent = 'Negar';
-      }
-    });
-  }
-
-  // ------------------------------------------------ manifestar
-  for (const b of raiz.querySelectorAll('[data-manifestar]')) {
-    b.addEventListener('click', async () => {
-      const chave = b.dataset.manifestar;
-      const lojaId = b.dataset.loja;
-      if (!lojaId) { ui.toast('Documento sem estabelecimento vinculado.', 'erro'); return; }
-
-      const confirmar = window.confirm(
-        `Manifestar "Ciência da Emissão" para a nota\n${chave}?\n\n` +
-        'Isso registra o evento na SEFAZ e libera o XML completo.');
-      if (!confirmar) return;
-
-      b.disabled = true;
-      b.textContent = 'Enviando…';
-      try {
-        const pedido = await criar('xml_pedidos', {
-          acao: 'manifestar',
-          loja_id: lojaId,
-          cnpj: b.closest('tr').querySelector('td').textContent.trim(),
-          chave,
-          ult_nsu: '0',
-          tp_amb: '1',
-          cuf: '23',
-          criado_por: ctx.perfil?.id || null,
-        });
-        andamento.innerHTML = `<div class="cartao">
-          <strong>⏳ Manifestação enviada para a fila</strong> — a SEFAZ processa
-          em instantes e o XML completo aparece na lista.</div>`;
-        acompanhar(pedido.id);
-      } catch (erro) {
-        ui.toast(erro.message, 'erro');
-        b.disabled = false;
-        b.textContent = 'Manifestar';
-      }
-    });
-  }
-
   // --------------------------------------------- pesquisa nos baixados
   const buscaDocs = raiz.querySelector('#busca-docs');
-  const filtroPrazo = raiz.querySelector('#filtro-prazo');
   const contador = raiz.querySelector('#contador');
-
-  const categorias = new Map();
-  for (const d of baixados) {
-    const p = prazoManifestacao(d);
-    categorias.set(d.id, p ? (p.vencida ? 'vencidas' : 'no_prazo') : 'outros');
-  }
 
   function aplicarFiltros() {
     const termo = (buscaDocs?.value || '').trim().toLowerCase();
-    const modo = filtroPrazo?.value || 'todos';
     let visiveis = 0;
 
     for (const tr of raiz.querySelectorAll('tr[data-busca]')) {
-      const id = tr.dataset.id;
-      const categoria = categorias.get(id) || 'outros';
-      const casaTexto = !termo || tr.dataset.busca.includes(termo);
-      const casaPrazo = modo === 'todos' || categoria === modo;
-      const mostra = casaTexto && casaPrazo;
+      const mostra = !termo || tr.dataset.busca.includes(termo);
 
       tr.hidden = !mostra;
       if (mostra) visiveis += 1;
     }
 
     if (contador) {
-      const filtrando = !!termo || modo !== 'todos';
+      const filtrando = !!termo;
       contador.textContent = filtrando ? `${visiveis} de ${baixados.length}` : baixados.length;
     }
   }
 
   buscaDocs?.addEventListener('input', aplicarFiltros);
-  filtroPrazo?.addEventListener('change', aplicarFiltros);
 
   // ------------------------------------------------- download automático
-  const caixaAuto = raiz.querySelector('#auto');
-  const autoLoja = raiz.querySelector('#auto-loja');
-  const autoCnpj = raiz.querySelector('#auto-cnpj');
-  const autoStatus = raiz.querySelector('#auto-status');
-  let ultimoNsu = config.ult_nsu || '0';
-
-  function mostrarStatus() {
-    if (!autoStatus) return;
-    autoStatus.textContent = caixaAuto.checked
-      ? `ligado · último NSU ${ultimoNsu}`
-      : 'desligado';
-  }
-  mostrarStatus();
-
-  autoLoja.addEventListener('change', () => {
-    const cnpj = (autoLoja.selectedOptions[0]?.dataset.cnpj || '').replace(/\D/g, '');
-    if (cnpj) autoCnpj.value = cnpj;
-  });
-
-  raiz.querySelector('#salvar-auto').addEventListener('click', async () => {
-    const cnpj = autoCnpj.value.replace(/\D/g, '');
-    const lojaId = autoLoja.value || null;
-
-    if (caixaAuto.checked && (!lojaId || cnpj.length !== 14)) {
-      ui.toast('Escolha o estabelecimento e informe o CNPJ.', 'erro');
-      return;
-    }
-
+  raiz.querySelector('#salvar-auto')?.addEventListener('click', async () => {
     const botao = raiz.querySelector('#salvar-auto');
+    const status = raiz.querySelector('#auto-status');
     botao.disabled = true;
     try {
-      const cuf = (autoLoja.selectedOptions[0]?.dataset.cuf || '23').slice(0, 2);
-      const { error } = await sb.from('xml_config').update({
-        automatico: caixaAuto.checked,
-        loja_id: lojaId,
-        cnpj: cnpj || null,
-        cuf,
-        atualizado_em: new Date().toISOString(),
-        atualizado_por: ctx.perfil?.id || null,
-      }).eq('id', true);
-      if (error) throw error;
-
-      mostrarStatus();
-      ui.toast(caixaAuto.checked
-        ? 'Download automático ligado.'
-        : 'Download automático desligado.');
+      const certLojaId = lojasClaeck.find((l) =>
+        (l.cnpj_cpf || '').replace(/\D/g, '') === '08207869000113')?.id || null;
+      for (const caixa of raiz.querySelectorAll('.auto-loja')) {
+        const { error } = await sb.from('xml_config_lojas').upsert({
+          loja_id: caixa.dataset.loja,
+          cnpj: caixa.dataset.cnpj,
+          certificado_loja_id: certLojaId,
+          automatico: caixa.checked,
+          tp_amb: '1',
+          cuf: '23',
+          atualizado_em: new Date().toISOString(),
+          atualizado_por: ctx.perfil?.id || null,
+        }, { onConflict: 'loja_id' });
+        if (error) throw error;
+      }
+      if (status) status.textContent = 'configuração salva';
+      ui.toast('Download automático por loja salvo (sem manifestação).');
     } catch (erro) {
       ui.toast(erro.message, 'erro');
     } finally {
