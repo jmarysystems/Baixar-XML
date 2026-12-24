@@ -1,10 +1,17 @@
-"""Worker do GitHub Actions: processa a fila xml_pedidos baixando da SEFAZ.
+"""Worker do GitHub Actions: baixa XML da SEFAZ SEM manifestar.
 
-Regras importantes:
-  • retoma de onde parou (guarda o último NSU no próprio pedido);
-  • não duplica documentos (confere NSU já gravado);
-  • ao receber 656 devolve o pedido para a fila em vez de falhar;
-  • espera entre lotes para não estourar o limite da SEFAZ.
+Só distribuição DF-e (distNSU/consChNFe): grava resumos (resNFe) e XML
+completos (procNFe) já disponíveis em xml_baixados. Nenhum evento de
+ciência/confirmação/operação não realizada é enviado; pedidos antigos
+com acao manifestar/negar são recusados sem chamar a SEFAZ.
+
+Regras:
+  • configuração e NSU por loja (xml_config_lojas); o certificado da
+    Loja 01 serve às 4 lojas da mesma raiz de CNPJ;
+  • trava de raiz: certificado de outra raiz não é usado;
+  • cStat 137/656 ou fim da fila: próxima consulta só em 1 hora;
+  • deduplicação por CNPJ+chave+schema e CNPJ+NSU; o resumo é
+    substituído pelo XML completo quando ele chega.
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -34,36 +42,50 @@ SUPA = os.environ.get("SUPABASE_URL", "https://cowbpaaaguylhlvnlaac.supabase.co"
 SERVICE = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 ENDPOINT = "https://www1.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx"
 
-LOTES_POR_EXECUCAO = 3      # quantos lotes de 50 por rodada do workflow
-ESPERA_ENTRE_LOTES = 45     # segundos entre lotes
+LOTES_POR_EXECUCAO = 3      # lotes de até 50 documentos por pedido/rodada
+ESPERA_ENTRE_LOTES = 45     # segundos entre lotes em cadeia
+TRAVA_SEGUNDOS = 3600       # 1 hora após 137/656/fim da fila
 
-ENDPOINT_EVENTO = "https://www.nfe.fazenda.gov.br/NFeRecepcaoEvento4/NFeRecepcaoEvento4.asmx"
-
-MOLDE_EVENTO = """<evento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">
-  <infEvento Id="ID{tp_evento}{chave}{seq:02d}">
-    <cOrgao>{cuf}</cOrgao>
-    <tpAmb>{tp_amb}</tpAmb>
-    <CNPJ>{cnpj}</CNPJ>
-    <chNFe>{chave}</chNFe>
-    <dhEvento>{dh_evento}</dhEvento>
-    <tpEvento>{tp_evento}</tpEvento>
-    <nSeqEvento>{seq}</nSeqEvento>
-    <verEvento>1.00</verEvento>
-    <detEvento versao="1.00">
-      <descEvento>{descricao}</descEvento>
-      {justificativa}
-    </detEvento>
-  </infEvento>
-</evento>"""
-
-ENVELOPE_EVENTO = """<?xml version="1.0" encoding="utf-8"?>
-<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
-  <soap12:Body>
-    <nfeRecepcaoEvento xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4">
-      <nfeDadosMsg>{evento}</nfeDadosMsg>
-    </nfeRecepcaoEvento>
-  </soap12:Body>
-</soap12:Envelope>"""
+# Raiz ICP-Brasil v10 (ITI), mesma do worker CCG: o bundle padrão do
+# GitHub Actions não a inclui. Hostname e cadeia continuam verificados.
+ICP_BRASIL_V10_PEM = """-----BEGIN CERTIFICATE-----
+MIIGrDCCBJSgAwIBAgIJANLVi0S/gZNCMA0GCSqGSIb3DQEBDQUAMIGYMQswCQYD
+VQQGEwJCUjETMBEGA1UECgwKSUNQLUJyYXNpbDE9MDsGA1UECww0SW5zdGl0dXRv
+IE5hY2lvbmFsIGRlIFRlY25vbG9naWEgZGEgSW5mb3JtYWNhbyAtIElUSTE1MDMG
+A1UEAwwsQXV0b3JpZGFkZSBDZXJ0aWZpY2Fkb3JhIFJhaXogQnJhc2lsZWlyYSB2
+MTAwHhcNMTkwNzAxMTkxNTU5WhcNMzIwNzAxMTIwMDU5WjCBmDELMAkGA1UEBhMC
+QlIxEzARBgNVBAoMCklDUC1CcmFzaWwxPTA7BgNVBAsMNEluc3RpdHV0byBOYWNp
+b25hbCBkZSBUZWNub2xvZ2lhIGRhIEluZm9ybWFjYW8gLSBJVEkxNTAzBgNVBAMM
+LEF1dG9yaWRhZGUgQ2VydGlmaWNhZG9yYSBSYWl6IEJyYXNpbGVpcmEgdjEwMIIC
+IjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAk3AxKl1ZtP0pNyjChqO7qNkn
++/sClZeqiV/Kd7KnnbkDbI2y3VWcUG7feCE/deIxot6GH6JXncRG794UZl+4doD0
+D0/cEwBd4DvrDSZm0RT40xhmYYOTxZDJxv+coTHdmsT5aNmSkktfjzYX4HQHh/7M
+em+kTOpT/3E4K6B7KVs9HkOT7nXx5yU1qYbVWqI0qpJM9mOTSFx8C9HiKcHvLCvt
+1ioXKPAmFuHPkayOcXP2MXeb+VRNjWKU4E+L2t5uZPKVx1M/9i1DztlLb4K8OfYg
+GaPDUSF1sxnoGk5qZHLleO6KjCpmuQepmgsBvxi2YNO7X2YUwQQx1AXNSolgtkAR
+5gt+1WzxhbFUhItQqlhqxgWHefLmiT5T/Ctz/P2v+zSO4efkkIzsi1iwD+ypZvM2
+lnIvB24RcSN6jzmCahLPX4CwjwIK6JsSoMVxIhpZHCguUP4LXqP8IWUZ6WgS/4zB
+7B9E0EICl2rM1PRy+6ulv+ZOW256e8a0pijUB+hXM1msUq9L92476FAAX8va3sP7
++Uut94+bGHmubcTLImWUPrxNT7QyrvE3FyHicfiHioeFL2oV4cXTLZrEq2wS8R4P
+KPdSzNn5Z9e2uMEGYQaSNO+OwvVycpIhOBOqrm12wJ9ZhWKtM5UOo34/o37r5ZBI
+TYXAGbhqQDB9mWXwH+0CAwEAAaOB9jCB8zBOBgNVHSAERzBFMEMGBWBMAQEAMDow
+OAYIKwYBBQUHAgEWLGh0dHA6Ly9hY3JhaXouaWNwYnJhc2lsLmdvdi5ici9EUENh
+Y3JhaXoucGRmMEAGA1UdHwQ5MDcwNaAzoDGGL2h0dHA6Ly9hY3JhaXouaWNwYnJh
+c2lsLmdvdi5ici9MQ1JhY3JhaXp2MTAuY3JsMB8GA1UdIwQYMBaAFHTzfv/8n1N6
+8Xzrqz6kptoYukVjMB0GA1UdDgQWBBR0837//J9TevF866s+pKbaGLpFYzAPBgNV
+HRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQ0FAAOCAgEA
+eCNhBSuy/Ih/T+1VOtAJju85SrtoE3vET1qXASpmjQllDHG/ph7VFNRAkC+gha+B
+CbjoA5oJ/8wwl+Qdp1KGz6nXXFTLx3osU+kjm0srmBf9nyXHPqvFyvBeB0A7sYb7
+TmII9GKD20oCxsdkccR/oE/JuTaNnGq0GYZ2aDb5v62uLi21Y6P9UBiTxZqQ4ojW
+ET6kXNjlK238jpXv17FR8Sg3VusCvX7Q8eJkavvHHZDeWck2fSA+ycAc2JeL2Z0B
+MSxGWpH32WM9J8+6XqCJUXHiWEV0zCE8wDYiYC+047pTxQI/gB/FcU7jvylh98DJ
+kQPHd/Tp6Og3ynlDA9n9uBbxYHVRZs9vsZ/7xTFaxRe+zk8dhgKgZ/3RrcMFB570
+2t8LFbyuUE/kQVY6rZ0QJ9qMWQ7VPLRwRhiMeU3k8WDJb/tBbOXHBqldTbWyQ+mp
+MEDWhbrzE/IED82wAuO23Tb05cYk2xC7+Izef8fSc3XdJDuPSbcDpWukzyCDtSEH
+isLiGEtIbYRiPsF3czlQPsnIEVoTTCWxHCH1zYR6zScSv18Qh69qVe2J40K5jZoP
+GEOhq/oKhVJQAdvAFW5Odp7mF3Tk9nivjjsctJSxY26LFiV5GRV+07SSse4ti0aO
+jO5PLg5SWjfcOtBG2rz02EIvQAmLcb0kGBtfdj0lW/w=
+-----END CERTIFICATE-----"""
 
 CABECALHO = """<?xml version="1.0" encoding="utf-8"?>
 <soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -93,17 +115,25 @@ MOLDE_NSU = """        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" ve
         </distDFeInt>"""
 
 
+def agora_dt():
+    return datetime.now(timezone.utc)
+
+
 def agora():
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return agora_dt().strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def api(caminho, metodo="GET", corpo=None, bruto=False):
+def daqui_a_1h():
+    return (agora_dt() + timedelta(seconds=TRAVA_SEGUNDOS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def api(caminho, metodo="GET", corpo=None, bruto=False, cabecalhos=None):
     dados = json.dumps(corpo).encode() if corpo is not None else None
     req = urllib.request.Request(
         SUPA + caminho, data=dados, method=metodo,
         headers={"apikey": SERVICE, "Authorization": f"Bearer {SERVICE}",
                  "Content-Type": "application/json",
-                 "Prefer": "return=representation"})
+                 "Prefer": "return=representation", **(cabecalhos or {})})
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             conteudo = resp.read()
@@ -119,14 +149,80 @@ def api(caminho, metodo="GET", corpo=None, bruto=False):
             return exc.code, texto
 
 
-def pegar_pendente(ja_processados=None, somente_eventos=False, somente_baixar=False):
-    ja_processados = ja_processados or set()
-    filtro = ""
-    if somente_eventos:
-        filtro = "&acao=in.(manifestar,negar)"
-    elif somente_baixar:
-        filtro = "&acao=eq.baixar"
-    st, r = api("/rest/v1/xml_pedidos?status=eq.pendente&order=criado_em&limit=20" + filtro)
+def api_tudo(caminho):
+    """Lê paginando de 1000 em 1000 (teto do PostgREST)."""
+    linhas, inicio = [], 0
+    while True:
+        st, r = api(caminho, cabecalhos={"Range-Unit": "items",
+                                         "Range": f"{inicio}-{inicio + 999}"})
+        if st not in (200, 206) or not r:
+            return linhas
+        linhas.extend(r)
+        if len(r) < 1000:
+            return linhas
+        inicio += 1000
+
+
+# ------------------------------------------------------------ configuração
+
+def ler_configs():
+    """Configuração por loja; [] enquanto o SQL não foi rodado."""
+    st, r = api("/rest/v1/xml_config_lojas?select=*&order=cnpj")
+    if st == 200 and r:
+        return r
+    if st != 200:
+        print(f"xml_config_lojas indisponível ({st}) — rode o SQL de configuração")
+    return []
+
+
+def config_do_cnpj(cnpj):
+    for cfg in ler_configs():
+        if cfg.get("cnpj") == cnpj:
+            return cfg
+    return None
+
+
+def salvar_config_loja(cnpj, **campos):
+    campos["atualizado_em"] = agora()
+    st, _ = api(f"/rest/v1/xml_config_lojas?cnpj=eq.{cnpj}", "PATCH", campos)
+    return st < 300
+
+
+def agendar_automaticos():
+    """Cria pedido auto por loja ligada e fora da trava de 1 hora."""
+    criados = 0
+    for cfg in ler_configs():
+        if not cfg.get("automatico"):
+            continue
+        proxima = cfg.get("proxima_consulta_em")
+        if proxima and proxima > agora():
+            print(f"  {cfg['cnpj']}: trava até {proxima}")
+            continue
+        st, ativos = api("/rest/v1/xml_pedidos?status=in.(pendente,processando)"
+                         f"&origem=eq.auto&cnpj=eq.{cfg['cnpj']}&limit=1")
+        if st == 200 and ativos:
+            continue
+        corpo = [{
+            "loja_id": cfg["loja_id"],
+            "cnpj": cfg["cnpj"],
+            "ult_nsu": cfg.get("ult_nsu") or "0",
+            "tp_amb": cfg.get("tp_amb", "1"),
+            "cuf": cfg.get("cuf", "23"),
+            "origem": "auto",
+            "acao": "baixar",
+            "status": "pendente",
+        }]
+        st, _ = api("/rest/v1/xml_pedidos", "POST", corpo)
+        if st < 300:
+            criados += 1
+            print(f"  pedido automático {cfg['cnpj']} (NSU {corpo[0]['ult_nsu']})")
+    return criados
+
+
+# ------------------------------------------------------------------- fila
+
+def pegar_pendente(ja_processados):
+    st, r = api("/rest/v1/xml_pedidos?status=eq.pendente&order=criado_em&limit=20")
     if st == 200 and r:
         r = [p for p in r if p["id"] not in ja_processados]
         if not r:
@@ -151,13 +247,24 @@ def usuario_para(pedido_id):
     return None
 
 
-def baixar_certificado(loja_id):
-    st, loja = api(f"/rest/v1/arm_lojas?select=certificado_caminho&id=eq.{loja_id}")
+# ------------------------------------------------------------- certificado
+
+def baixar_certificado(loja_id, cnpj_destino=None):
+    st, loja = api("/rest/v1/arm_lojas?select=certificado_caminho,certificado_nome"
+                   f"&id=eq.{loja_id}")
     if st != 200 or not loja:
-        raise RuntimeError("estabelecimento não encontrado")
+        raise RuntimeError("estabelecimento do certificado não encontrado")
     caminho = loja[0].get("certificado_caminho")
     if not caminho:
         raise RuntimeError("estabelecimento sem certificado digital")
+    if cnpj_destino:
+        achados = re.findall(r"\d{14}", loja[0].get("certificado_nome") or "")
+        destino = re.sub(r"\D", "", cnpj_destino)
+        if achados and achados[-1][:8] != destino[:8]:
+            raise RuntimeError(
+                f"certificado cadastrado é do CNPJ {achados[-1]}, de outra raiz; "
+                f"não baixa o CNPJ {destino}. Cadastre o A1 da raiz "
+                f"{destino[:8]} na Loja 01.")
 
     st, conteudo = api(f"/storage/v1/object/certificados/{caminho}", bruto=True)
     if st != 200:
@@ -167,35 +274,6 @@ def baixar_certificado(loja_id):
     if st != 200 or not senha:
         raise RuntimeError("senha do certificado não está no cofre")
     return conteudo, senha
-
-
-
-def chaves_pem(pfx: bytes, senha: str) -> tuple[str, str]:
-    """Devolve (chave_privada_pem, certificado_pem_com_cadeia)."""
-    chave, cert, extras = pkcs12.load_key_and_certificates(pfx, senha.encode())
-    if chave is None or cert is None:
-        raise RuntimeError("certificado inválido")
-
-    cadeia = [cert] + list(extras or [])
-    cert_pem = "".join(c.public_bytes(Encoding.PEM).decode() for c in cadeia)
-    chave_pem = chave.private_bytes(
-        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-    return chave_pem, cert_pem
-
-
-def contexto_tls_raw(chave_pem: str, cert_pem: str) -> ssl.SSLContext:
-    """Contexto TLS com o certificado em memória (PEM)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        cert_path = Path(tmp) / "cert.pem"
-        key_path = Path(tmp) / "key.pem"
-        cert_path.write_text(cert_pem, encoding="utf-8")
-        key_path.write_text(chave_pem, encoding="utf-8")
-
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-    return ctx
 
 
 def contexto_tls(pfx: bytes, senha: str) -> ssl.SSLContext:
@@ -208,24 +286,29 @@ def contexto_tls(pfx: bytes, senha: str) -> ssl.SSLContext:
         cert_path = Path(tmp) / "cert.pem"
         key_path = Path(tmp) / "key.pem"
         cert_path.write_text(
-            "".join(c.public_bytes(Encoding.PEM).decode() for c in cadeia), encoding="utf-8")
+            "".join(c.public_bytes(Encoding.PEM).decode() for c in cadeia),
+            encoding="utf-8")
         key_path.write_text(
-            chave.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
+            chave.private_bytes(
+                Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
             encoding="utf-8")
 
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        ctx.load_verify_locations(cadata=ICP_BRASIL_V10_PEM)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     return ctx
 
+
+# ------------------------------------------------------------------ SEFAZ
 
 def consultar(ctx, cnpj, ult_nsu, tp_amb, cuf, chave=None):
     if chave:
         dados = MOLDE_CHAVE.format(tp_amb=tp_amb, cuf=cuf, cnpj=cnpj, chave=chave)
     else:
         dados = MOLDE_NSU.format(tp_amb=tp_amb, cuf=cuf, cnpj=cnpj,
-                                 ult_nsu=ult_nsu.zfill(15))
+                                 ult_nsu=str(ult_nsu).zfill(15))
     corpo = CABECALHO.format(dados=dados).encode()
     req = urllib.request.Request(
         ENDPOINT, data=corpo, method="POST",
@@ -251,363 +334,207 @@ def extrair(resposta):
         emitida = re.search(r"<dhEmi>([^<]+)</dhEmi>", xml)
         emitente = (re.search(r"<emit>(?:.|\n)*?<CNPJ>(\d{14})</CNPJ>", xml)
                     or re.search(r"<CNPJ>(\d{14})</CNPJ>", xml))
-        emitente_nome = re.search(r"<emit>(?:.|\n)*?<xNome>([^<]+)</xNome>", xml)
+        emitente_nome = (re.search(r"<emit>(?:.|\n)*?<xNome>([^<]+)</xNome>", xml)
+                         or re.search(r"<xNome>([^<]+)</xNome>", xml))
+        esquema = schema.group(1) if schema else None
         docs.append({
             "nsu": nsu.group(1) if nsu else None,
-            "schema": schema.group(1) if schema else None,
+            "schema": esquema,
             "chave": chave.group(1) if chave else None,
             "emitida_em": emitida.group(1) if emitida else None,
             "emitente_cnpj": emitente.group(1) if emitente else None,
             "emitente_nome": emitente_nome.group(1) if emitente_nome else None,
-            "tipo": "NF-e" if (schema and schema.group(1).startswith("procNFe"))
-                    else (schema.group(1) if schema else "documento"),
+            "tipo": "NF-e" if (esquema or "").startswith("procNFe")
+                    else (esquema or "documento"),
             "xml": xml,
         })
     return docs
 
 
-def nsus_gravados(cnpj):
-    st, r = api(f"/rest/v1/xml_baixados?select=nsu&cnpj=eq.{cnpj}&chave=not.is.null"
-                if False else f"/rest/v1/xml_baixados?select=nsu&cnpj=eq.{cnpj}")
-    if st == 200 and r:
-        return {linha["nsu"] for linha in r if linha.get("nsu")}
-    return set()
+# --------------------------------------------------------------- gravação
+
+def existentes(cnpj):
+    """Índice do que já está no Radar para o CNPJ (paginado)."""
+    linhas = api_tudo("/rest/v1/xml_baixados?select=id,chave,schema,nsu"
+                      f"&cnpj=eq.{cnpj}&order=id")
+    por_chave_schema, por_nsu, resumo_por_chave = {}, set(), {}
+    for linha in linhas:
+        if linha.get("nsu"):
+            por_nsu.add(str(linha["nsu"]).zfill(15))
+        if linha.get("chave"):
+            por_chave_schema[(linha["chave"], linha.get("schema"))] = linha["id"]
+            if (linha.get("schema") or "").startswith("resNFe"):
+                resumo_por_chave[linha["chave"]] = linha["id"]
+    return por_chave_schema, por_nsu, resumo_por_chave
 
 
-def maior_nsu(cnpj):
-    st, r = api(f"/rest/v1/xml_baixados?select=nsu&cnpj=eq.{cnpj}"
-                "&order=nsu.desc&limit=1")
-    if st == 200 and r and r[0].get("nsu"):
-        return r[0]["nsu"]
-    return None
+def gravar(loja_id, cnpj, docs, indice, criado_por):
+    """Insere novos, substitui resumo por completo, nunca duplica."""
+    por_chave_schema, por_nsu, resumo_por_chave = indice
+    gravados = 0
+    for doc in docs:
+        nsu = str(doc["nsu"]).zfill(15) if doc.get("nsu") else None
+        chave, esquema = doc.get("chave"), doc.get("schema")
+        if nsu and nsu in por_nsu:
+            continue
+        if chave and (chave, esquema) in por_chave_schema:
+            continue
+        corpo = {"loja_id": loja_id, "cnpj": cnpj, "criado_por": criado_por,
+                 **doc, "nsu": nsu}
+        # XML completo substitui o resumo da mesma chave, na mesma linha.
+        if chave and (esquema or "").startswith("procNFe") \
+                and chave in resumo_por_chave:
+            st, _ = api(f"/rest/v1/xml_baixados?id=eq.{resumo_por_chave[chave]}",
+                        "PATCH", corpo)
+            if st < 300:
+                gravados += 1
+                por_chave_schema[(chave, esquema)] = resumo_por_chave.pop(chave)
+                if nsu:
+                    por_nsu.add(nsu)
+            continue
+        # Resumo de nota que já tem XML completo não entra.
+        if chave and (esquema or "").startswith("resNFe") and any(
+                k[0] == chave and (k[1] or "").startswith("procNFe")
+                for k in por_chave_schema):
+            continue
+        st, r = api("/rest/v1/xml_baixados", "POST", [corpo])
+        if st >= 300:
+            print(f"    falha ao gravar NSU {nsu}: {st}")
+            continue
+        gravados += 1
+        if nsu:
+            por_nsu.add(nsu)
+        if chave:
+            novo_id = r[0]["id"] if isinstance(r, list) and r else None
+            por_chave_schema[(chave, esquema)] = novo_id
+            if (esquema or "").startswith("resNFe"):
+                resumo_por_chave[chave] = novo_id
+    return gravados
 
 
-def gravar(loja_id, cnpj, docs, ja_existem, criado_por):
-    novos = [d for d in docs if d.get("nsu") not in ja_existem]
-    if not novos:
-        return 0
-    corpo = [{"loja_id": loja_id, "cnpj": cnpj, "criado_por": criado_por, **d}
-             for d in novos]
-    st, _ = api("/rest/v1/xml_baixados", "POST", corpo)
-    if st >= 300:
-        print(f"    falha ao gravar: {st}")
-        return 0
-    ja_existem.update(d["nsu"] for d in novos if d.get("nsu"))
-    return len(novos)
+def registrar_consulta(cnpj, cstat, ult=None, maximo=None, travar=False):
+    campos = {"ultimo_cstat": cstat, "ultima_consulta_em": agora()}
+    if ult:
+        campos["ult_nsu"] = str(ult).lstrip("0") or "0"
+    if maximo:
+        campos["max_nsu"] = str(maximo).lstrip("0") or "0"
+    if travar:
+        campos["proxima_consulta_em"] = daqui_a_1h()
+    salvar_config_loja(cnpj, **campos)
 
+
+# -------------------------------------------------------------- processar
 
 def processar(pedido):
-    pfx, senha = baixar_certificado(pedido["loja_id"])
+    cnpj = re.sub(r"\D", "", pedido.get("cnpj") or "")
+    cfg = config_do_cnpj(cnpj)
+    cert_loja_id = (cfg or {}).get("certificado_loja_id") or pedido["loja_id"]
+    pfx, senha = baixar_certificado(cert_loja_id, cnpj_destino=cnpj)
     ctx = contexto_tls(pfx, senha)
 
-    cnpj = pedido["cnpj"]
-    ja_existem = nsus_gravados(cnpj)
+    indice = existentes(cnpj)
     criado_por = usuario_para(pedido["id"])
-
-    ult = (pedido.get("ult_nsu") or "0").zfill(15)
-    if ult == "0" * 15:
-        salvo = maior_nsu(cnpj)
-        if salvo:
-            ult = salvo.zfill(15)
-            print(f"  retomando do NSU {ult}")
+    tp_amb, cuf = pedido.get("tp_amb", "1"), pedido.get("cuf", "23")
 
     chave_pedido = (pedido.get("chave") or "").strip() or None
     if chave_pedido:
-        print(f"  consulta pela chave {chave_pedido}")
-        resposta = consultar(ctx, cnpj, ult, pedido.get("tp_amb", "1"),
-                             pedido.get("cuf", "23"), chave_pedido)
-        cstat = re.search(r"<cStat>(\d+)</cStat>", resposta)
-        cstat = cstat.group(1) if cstat else "?"
+        resposta = consultar(ctx, cnpj, "0", tp_amb, cuf, chave_pedido)
+        cstat = (re.search(r"<cStat>(\d+)</cStat>", resposta) or [None, "?"])[1]
         motivo = re.search(r"<xMotivo>([^<]+)</xMotivo>", resposta)
-
+        registrar_consulta(cnpj, cstat, travar=(cstat == "656"))
         if cstat == "656":
-            print("  SEFAZ bloqueou (656) — devolvendo para a fila")
             atualizar_pedido(pedido["id"], status="pendente",
-                             mensagem="Aguardando o limite da SEFAZ liberar")
+                             mensagem="Aguardando o limite da SEFAZ liberar (1h)")
             return 0, True
-
         docs = extrair(resposta)
-        gravados = gravar(pedido["loja_id"], cnpj, docs, ja_existem, criado_por) if docs else 0
+        gravados = gravar(pedido["loja_id"], cnpj, docs, indice, criado_por)
         print(f"  chave: {len(docs)} documento(s), {gravados} novo(s) "
               f"(cStat {cstat}{' - ' + motivo.group(1) if motivo else ''})")
         return gravados, False
 
+    ult = str(pedido.get("ult_nsu") or "0").zfill(15)
+    if ult == "0" * 15 and cfg and str(cfg.get("ult_nsu") or "0") != "0":
+        ult = str(cfg["ult_nsu"]).zfill(15)
+        print(f"  retomando do NSU {ult} da configuração da loja")
+
     total = 0
     for lote in range(1, LOTES_POR_EXECUCAO + 1):
-        resposta = consultar(ctx, cnpj, ult, pedido.get("tp_amb", "1"), pedido.get("cuf", "23"))
-
-        cstat = re.search(r"<cStat>(\d+)</cStat>", resposta)
-        cstat = cstat.group(1) if cstat else "?"
+        resposta = consultar(ctx, cnpj, ult, tp_amb, cuf)
+        cstat = (re.search(r"<cStat>(\d+)</cStat>", resposta) or [None, "?"])[1]
         motivo = re.search(r"<xMotivo>([^<]+)</xMotivo>", resposta)
+        novo = re.search(r"<ultNSU>(\d+)</ultNSU>", resposta)
+        maximo = re.search(r"<maxNSU>(\d+)</maxNSU>", resposta)
+        ult_resposta = novo.group(1) if novo else ult
+        max_resposta = maximo.group(1) if maximo else None
 
         if cstat == "656":
-            print("  SEFAZ bloqueou (656) — devolvendo para a fila")
+            registrar_consulta(cnpj, cstat, ult, max_resposta, travar=True)
             atualizar_pedido(pedido["id"], status="pendente", ult_nsu=ult,
-                             mensagem="Aguardando o limite da SEFAZ liberar")
+                             mensagem="SEFAZ bloqueou (656); nova consulta em 1h")
             return total, True
 
         docs = extrair(resposta)
         if docs:
-            gravados = gravar(pedido["loja_id"], cnpj, docs, ja_existem, criado_por)
+            gravados = gravar(pedido["loja_id"], cnpj, docs, indice, criado_por)
             total += gravados
-            print(f"  lote {lote}: {len(docs)} recebidos, {gravados} novos (total {total})")
+            print(f"  lote {lote}: {len(docs)} recebidos, {gravados} novos "
+                  f"(total {total})")
 
-        novo = re.search(r"<ultNSU>(\d+)</ultNSU>", resposta)
-        maximo = re.search(r"<maxNSU>(\d+)</maxNSU>", resposta)
-
-        if not docs or not novo:
-            print(f"  sem documentos novos (cStat {cstat}"
-                  f"{' - ' + motivo.group(1) if motivo else ''})")
-            return total, False
-
-        ult = novo.group(1)
-        pedido["_ult_nsu"] = ult
+        esgotou = (cstat == "137" or not docs
+                   or (max_resposta and ult_resposta == max_resposta))
+        registrar_consulta(cnpj, cstat, ult_resposta, max_resposta,
+                           travar=bool(esgotou))
+        ult = ult_resposta
         atualizar_pedido(pedido["id"], ult_nsu=ult, status="processando",
-                         documentos=total, mensagem=f"em andamento ({total} documentos)")
+                         documentos=total,
+                         mensagem=f"em andamento ({total} documentos)")
 
-        if pedido.get("origem") == "auto":
-            salvar_config(ult_nsu=ult)
-
-        if maximo and ult == maximo.group(1):
-            print("  chegou ao último NSU disponível")
+        if esgotou:
+            print(f"  fim da fila (cStat {cstat}"
+                  f"{' - ' + motivo.group(1) if motivo else ''}); "
+                  "próxima consulta em 1h")
             return total, False
-
         if lote < LOTES_POR_EXECUCAO:
             print(f"  aguardando {ESPERA_ENTRE_LOTES}s…")
             time.sleep(ESPERA_ENTRE_LOTES)
 
-    print("  fim do lote desta execução — continua na próxima")
     atualizar_pedido(pedido["id"], status="pendente", ult_nsu=ult,
-                     documentos=total, mensagem=f"continua na próxima execução ({total} até agora)")
+                     documentos=total,
+                     mensagem=f"continua na próxima execução ({total} até agora)")
     return total, True
 
 
-def ler_config():
-    st, r = api("/rest/v1/xml_config?select=*&id=eq.true")
-    if st == 200 and r:
-        return r[0]
-    return None
-
-
-def salvar_config(**campos):
-    campos["atualizado_em"] = agora()
-    api("/rest/v1/xml_config?id=eq.true", "PATCH", campos)
-
-
-def agendar_automatico(cfg):
-    """Se o modo automático está ligado, garante um pedido na fila."""
-    if not cfg or not cfg.get("automatico") or not cfg.get("loja_id"):
-        return None
-
-    st, ativos = api("/rest/v1/xml_pedidos?status=in.(pendente,processando)"
-                     "&origem=eq.auto&limit=1")
-    if st == 200 and ativos:
-        return None
-
-    corpo = [{
-        "loja_id": cfg["loja_id"],
-        "cnpj": cfg.get("cnpj"),
-        "ult_nsu": cfg.get("ult_nsu") or "0",
-        "tp_amb": cfg.get("tp_amb", "1"),
-        "cuf": cfg.get("cuf", "23"),
-        "origem": "auto",
-        "status": "pendente",
-    }]
-    st, r = api("/rest/v1/xml_pedidos", "POST", corpo)
-    if st < 300:
-        print(f"  pedido automático criado (NSU {corpo[0]['ult_nsu']})")
-        return r[0] if isinstance(r, list) else None
-    return None
-
-
-def atualizar_config_pos_pedido(pedido):
-    cfg = ler_config()
-    if not cfg:
-        return
-    novo_ult = pedido.get("_ult_nsu") or cfg.get("ult_nsu") or "0"
-    salvar_config(ult_nsu=novo_ult)
-
-
-
-def assinar_evento(evento_xml: str, chave_pem: str, cert_pem: str) -> str:
-    """Assina o infEvento (XMLDSig enveloped, SHA-1 como no manual da NF-e)."""
-    from lxml import etree
-    from signxml import XMLSigner, methods
-
-    class AssinadorNFe(XMLSigner):
-        # a NF-e ainda usa SHA-1 no XMLDSig; o signxml bloqueia por padrão
-        def check_deprecated_methods(self):
-            return None
-
-    raiz = etree.fromstring(evento_xml.encode("utf-8"))
-    inf = raiz.find("{http://www.portalfiscal.inf.br/nfe}infEvento")
-    id_evento = inf.get("Id")
-
-    assinador = AssinadorNFe(
-        method=methods.enveloped,
-        signature_algorithm="rsa-sha1",
-        digest_algorithm="sha1",
-        c14n_algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315",
-    )
-    assinado = assinador.sign(inf, key=chave_pem, cert=cert_pem,
-                              reference_uri=f"#{id_evento}")
-
-    # o signxml devolve o elemento já com a assinatura: recoloca na árvore
-    if assinado is not None and assinado is not inf:
-        raiz.replace(inf, assinado)
-
-    return etree.tostring(raiz, encoding="unicode")
-
-
-def enviar_evento(ctx, evento_assinado: str) -> str:
-    corpo = ENVELOPE_EVENTO.format(evento=evento_assinado).encode("utf-8")
-    req = urllib.request.Request(
-        ENDPOINT_EVENTO, data=corpo, method="POST",
-        headers={"Content-Type": "application/soap+xml; charset=utf-8",
-                 "SOAPAction":
-                     "http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento"})
-    with urllib.request.urlopen(req, context=ctx, timeout=90) as resp:
-        return resp.read().decode("utf-8", "replace")
-
-
-def manifestar(pedido, ctx, chave_pem, cert_pem):
-    """Envia a manifestação (ciência 210210 ou não realizada 210240)."""
-    chave = (pedido.get("chave") or "").strip()
-    if len(chave) != 44:
-        return False, "chave inválida para manifestar"
-
-    negar = (pedido.get("acao") == "negar")
-    justificativa = (pedido.get("justificativa") or "").strip()
-
-    if negar and len(justificativa) < 15:
-        return False, "a justificativa precisa de pelo menos 15 caracteres"
-
-    dh = time.strftime("%Y-%m-%dT%H:%M:%S-03:00", time.localtime())
-    evento = MOLDE_EVENTO.format(
-        tp_evento="210240" if negar else "210210",
-        chave=chave, seq=1, cuf=pedido.get("cuf", "23"),
-        tp_amb=pedido.get("tp_amb", "1"), cnpj=pedido["cnpj"], dh_evento=dh,
-        descricao="Operacao nao Realizada" if negar else "Ciencia da Emissao",
-        justificativa=f"<xJust>{justificativa}</xJust>" if negar else "",
-    )
-
-    assinado = assinar_evento(evento, chave_pem, cert_pem)
-    resposta = enviar_evento(ctx, assinado)
-
-    cstat = re.search(r"<cStat>(\d+)</cStat>", resposta)
-    motivo = re.search(r"<xMotivo>([^<]+)</xMotivo>", resposta)
-    codigo = cstat.group(1) if cstat else "?"
-
-    if codigo in {"128", "135", "573"}:
-        return True, f"manifestação registrada (cStat {codigo})"
-    if codigo == "656":
-        return None, "SEFAZ bloqueou (656)"
-    return False, f"cStat {codigo} - {motivo.group(1) if motivo else 'sem motivo'}"
-
-
 def main():
-    processados = 0
-    vistos = set()
-
-    cfg = ler_config()
-    if cfg and cfg.get("automatico"):
-        print(f"modo automático ligado (NSU {cfg.get('ult_nsu')})")
-        agendar_automatico(cfg)
-
-    # fase 1: downloads (limite da SEFAZ é apertado)
-    for _ in range(3):
-        pedido = pegar_pendente(vistos, somente_baixar=True)
-        if pedido:
-            vistos.add(pedido["id"])
+    agendar_automaticos()
+    processados, vistos = 0, set()
+    for _ in range(8):  # até 2 pedidos por loja na mesma rodada
+        pedido = pegar_pendente(vistos)
         if not pedido:
             break
+        vistos.add(pedido["id"])
         acao = pedido.get("acao") or "baixar"
-        print(f"pedido {pedido['id']} | CNPJ {pedido['cnpj']} | ação {acao}")
+        print(f"pedido {pedido['id']} | CNPJ {pedido.get('cnpj')} | ação {acao}")
+        if acao != "baixar":
+            atualizar_pedido(
+                pedido["id"], status="erro",
+                mensagem="Manifestação desativada: o Radar só baixa XML, "
+                         "sem ciência/confirmação.")
+            print("  recusado: manifestação desativada, SEFAZ não chamada")
+            processados += 1
+            continue
         try:
-            if acao in ("manifestar", "negar"):
-                pfx, senha_cert = baixar_certificado(pedido["loja_id"])
-                chave_p, cert_p = chaves_pem(pfx, senha_cert)
-                ctx_http = contexto_tls_raw(cert_p, chave_p)
-                ok, msg = manifestar(pedido, ctx_http, chave_p, cert_p)
-
-                if ok is None:
-                    atualizar_pedido(pedido["id"], status="pendente", mensagem=msg)
-                    continue
-                if not ok:
-                    atualizar_pedido(pedido["id"], status="erro", mensagem=msg)
-                    continue
-
-                # manifestou: busca o XML completo pela chave
-                resposta = consultar(ctx_http, pedido["cnpj"], "0",
-                                     pedido.get("tp_amb", "1"), pedido.get("cuf", "23"),
-                                     pedido.get("chave"))
-                docs = extrair(resposta)
-                ja_existem = nsus_gravados(pedido["cnpj"])
-                gravados = gravar(pedido["loja_id"], pedido["cnpj"], docs, ja_existem,
-                                  usuario_para(pedido["id"])) if docs else 0
-                tipo_manifestacao = "nao_realizada" if acao == "negar" else "ciencia"
-                api(f"/rest/v1/xml_baixados?chave=eq.{pedido.get('chave')}", "PATCH", {
-                    "manifestacao": tipo_manifestacao,
-                    "manifestada_em": agora(),
-                    "justificativa": pedido.get("justificativa"),
-                })
-
-                atualizar_pedido(pedido["id"], status="concluido", documentos=gravados,
-                                 mensagem=f"{msg}; {gravados} documento(s) completo(s)")
-                print(f"  {msg} | XML completo: {gravados}")
-                processados += 1
-                continue
-
             total, continua = processar(pedido)
             if not continua:
-                atualizar_pedido(pedido["id"], status="concluido", documentos=total,
-                                 mensagem=f"{total} documento(s) baixado(s)")
-                if pedido.get("origem") == "auto":
-                    atualizar_config_pos_pedido(pedido)
+                atualizar_pedido(pedido["id"], status="concluido",
+                                 documentos=total,
+                                 mensagem=f"{total} documento(s) baixado(s) "
+                                          "sem manifestação")
             print(f"  fim: {total} documentos | continua={continua}")
         except Exception as exc:  # noqa: BLE001
             atualizar_pedido(pedido["id"], status="erro", mensagem=str(exc))
             print(f"  erro: {exc}")
         processados += 1
-
-    print(f"downloads processados: {processados}")
-
-    # fase 2: eventos de manifestação (até 25 por execução)
-    eventos = 0
-    for _ in range(25):
-        pedido = pegar_pendente(vistos, somente_eventos=True)
-        if not pedido:
-            break
-        vistos.add(pedido["id"])
-        acao = pedido.get("acao")
-        print(f"evento {pedido['id']} | {acao} | chave {pedido.get('chave')}")
-        try:
-            pfx, senha_cert = baixar_certificado(pedido["loja_id"])
-            chave_p, cert_p = chaves_pem(pfx, senha_cert)
-            ctx_http = contexto_tls_raw(chave_p, cert_p)
-            ok, msg = manifestar(pedido, ctx_http, chave_p, cert_p)
-
-            if ok is None:
-                atualizar_pedido(pedido["id"], status="pendente", mensagem=msg)
-                continue
-            if not ok:
-                atualizar_pedido(pedido["id"], status="erro", mensagem=msg)
-                print(f"  recusado: {msg}")
-                continue
-
-            api(f"/rest/v1/xml_baixados?chave=eq.{pedido.get('chave')}", "PATCH", {
-                "manifestacao": "nao_realizada" if acao == "negar" else "ciencia",
-                "manifestada_em": agora(),
-                "justificativa": pedido.get("justificativa"),
-            })
-            atualizar_pedido(pedido["id"], status="concluido", mensagem=msg)
-            eventos += 1
-            print(f"  ok: {msg}")
-        except Exception as exc:  # noqa: BLE001
-            atualizar_pedido(pedido["id"], status="erro", mensagem=str(exc))
-            print(f"  erro: {exc}")
-
-    print(f"eventos processados: {eventos}")
+    print(f"pedidos processados: {processados}")
     return 0
 
 
