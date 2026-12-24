@@ -16,7 +16,7 @@ jobs:
           python-version: "3.12"
 
       - name: Instalar dependência
-        run: pip install --quiet cryptography signxml lxml
+        run: pip install --quiet cryptography
 
       - name: Processar fila
         env:
